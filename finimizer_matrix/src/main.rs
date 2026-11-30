@@ -41,7 +41,10 @@ pub enum Subcommands {
         n_threads: usize,
 
         #[arg(help = "Memory in gigabytes", short = 'm', long = "mem-gb", default_value = "4")]
-        mem_gb: usize
+        mem_gb: usize,
+
+        #[arg(help = "Also write a table of finimizer lengths: distinct finimizers, k-mer positions by strand, and (genome, distinct k-mer) pairs", long = "length-histogram")]
+        length_histogram: Option<PathBuf>,
     },
 
     #[command(arg_required_else_help = true)]
@@ -74,11 +77,11 @@ fn main() {
 
     let args = Cli::parse();
     match args.command {
-        Subcommands::Build { input: input_fof, output: out_path, temp_dir, k, n_threads, mem_gb, reverse, sparse} => {
+        Subcommands::Build { input: input_fof, output: out_path, temp_dir, k, n_threads, mem_gb, reverse, sparse, length_histogram} => {
             let input_paths: Vec<PathBuf> = BufReader::new(File::open(input_fof).unwrap()).lines().map(|f| PathBuf::from(f.unwrap())).collect();
 
             log::info!("Building for {} colors", input_paths.len());
-            let index = ColoredFinimizers::new(input_paths.as_slice(), k, n_threads, mem_gb, &temp_dir, reverse, sparse);
+            let index = ColoredFinimizers::new(input_paths.as_slice(), k, n_threads, mem_gb, &temp_dir, reverse, sparse, length_histogram.as_deref());
 
             log::info!("Verifying colex order");
             index.verify_colex_order();
