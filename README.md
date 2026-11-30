@@ -40,6 +40,7 @@ target/release/finimizer_matrix build -i refs.list -o out.cfm -d tmpdir -k 31 [O
 | `-m, --mem-gb N` | 4 | Memory budget, in GB, for building the SBWT. Peak memory also includes the SBWT itself and the per-color lists, so it can be well above this figure |
 | `--reverse` | off | Also index the reverse complements of the input sequences (normal for Finimap) |
 | `--sparse` | off | Store color sets as lists of integers. The memory reductions above apply to the default (dense) build, which is the one used and tested with Finimap |
+| `--length-histogram FILE` | off | Also write a table with one row per finimizer length: the number of distinct finimizers; the number of k-mer positions of the input genomes whose finimizer has that length, on the forward and on the reverse complement strand (so each k-mer counts as often as it occurs); and the number of (genome, distinct k-mer) pairs, both strands (repeats within a genome counted once). k-mers with characters other than A, C, G and T are skipped, as in the build. Dense builds only |
 
 Progress and the time of each phase are logged to stderr (set `RUST_LOG` to change the level).
 

@@ -282,7 +282,9 @@ fn add_elapsed(counter: &AtomicU64, start: std::time::Instant) {
 // handled together with a sliding window minimum: a shortest unique suffix of length len that
 // ends at position p lies inside the k-mers that end (exclusive) at p+1 ..= p+1-len+k, and
 // `candidates` holds those that can still be the minimum of some k-mer, smallest first.
-fn for_each_finimizer<F: FnMut(usize, usize)>(
+// Calls f(finimizer length, finimizer colex, k-mer colex, record index) for each k-mer of db
+// made of DNA characters
+fn for_each_finimizer<F: FnMut(usize, usize, usize, usize)>(
     index: &StreamingIndex<'_, SbwtIndex<SubsetMatrix>, LcsArray>,
     db: &jseqio::seq_db::SeqDB,
     k: usize,
@@ -291,7 +293,7 @@ fn for_each_finimizer<F: FnMut(usize, usize)>(
 ) {
     // (len, colex, last exclusive k-mer end that contains the candidate)
     let mut candidates = std::collections::VecDeque::<(usize, usize, usize)>::new();
-    for rec in db.iter() {
+    for (rec_idx, rec) in db.iter().enumerate() {
         let seq = rec.seq;
         let start = std::time::Instant::now();
         let sus = index.shortest_freq_bound_suffixes(seq, 1); // Shortest unique suffixes
@@ -322,10 +324,10 @@ fn for_each_finimizer<F: FnMut(usize, usize)>(
             }
 
             // The full k-mer should have an existing unique match
-            match x {
-                Some((_, range)) if range.len() == 1 => (),
+            let kmer_colex = match x {
+                Some((_, range)) if range.len() == 1 => range.start,
                 _ => panic!("The k-mer ending at {} has no unique match", kmer_end),
-            }
+            };
 
             while let Some(&(_, _, last_end)) = candidates.front() {
                 if last_end < kmer_end {
@@ -335,7 +337,7 @@ fn for_each_finimizer<F: FnMut(usize, usize)>(
                 }
             }
             let &(len, colex, _) = candidates.front().expect("Finimizer not found for kmer");
-            f(len, colex);
+            f(len, colex, kmer_colex, rec_idx);
         }
         add_elapsed(&times.pick_ns, start);
     }
@@ -425,13 +427,14 @@ pub fn identify_finimizers<P: AsRef<Path> + Send + Sync>(
     k: usize,
     n_threads: usize,
     reverse: bool,
-) -> (Vec<u8>, BitVec<u64, Lsb0>, Vec<u8>) {
+    count_positions: bool,
+) -> (Vec<u8>, BitVec<u64, Lsb0>, Vec<u8>, Vec<[u64; 3]>) {
     let thread_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n_threads)
         .build()
         .unwrap();
 
-    let (finimizer_lengths, finimizer_matrix, global_length_counts) = thread_pool.install(|| {
+    let (finimizer_lengths, finimizer_matrix, global_length_counts, position_counts) = thread_pool.install(|| {
         let sbwt_len = sbwt.n_sets();
         let n_colors = filenames.len();
 
@@ -440,7 +443,7 @@ pub fn identify_finimizers<P: AsRef<Path> + Send + Sync>(
 
         log::info!("Identifying finimizers");
         let times = SearchTimes::default();
-        let per_color_results: Vec<(Vec<u8>, Vec<u32>)> = filenames
+        let per_color_results: Vec<(Vec<u8>, Vec<u32>, Vec<[u64; 3]>)> = filenames
             .par_iter()
             .enumerate()
             .map(|(db_idx, path)| {
@@ -451,7 +454,17 @@ pub fn identify_finimizers<P: AsRef<Path> + Send + Sync>(
                 let mut this_color_colex_ranks = Vec::<usize>::new();
                 let mut unique_lengths: Vec<u32> = vec![0; k + 1];
                 let mut prev_colex: Option<usize> = None;
-                for_each_finimizer(&index, &db, k, &times, |len, colex| {
+                // With count_positions: the finimizer length of each k-mer position, by strand
+                // (load_db appends one reverse complement record per forward record), and the
+                // (k-mer, finimizer length) pairs, to count the distinct k-mers of this genome
+                let n_forward = db.sequence_count() / 2;
+                let mut positions: Vec<[u64; 3]> = vec![[0; 3]; if count_positions { k + 1 } else { 0 }];
+                let mut kmers: Vec<u64> = Vec::new();
+                for_each_finimizer(&index, &db, k, &times, |len, colex, kmer_colex, rec_idx| {
+                    if count_positions {
+                        positions[len][(rec_idx >= n_forward) as usize] += 1;
+                        kmers.push(((kmer_colex as u64) << 8) | len as u64);
+                    }
                     // Same effect as always storing, without writing to shared memory needlessly
                     if finimizer_lengths[colex].load(std::sync::atomic::Ordering::Relaxed) != len as u8 {
                         finimizer_lengths[colex]
@@ -464,18 +477,31 @@ pub fn identify_finimizers<P: AsRef<Path> + Send + Sync>(
                     prev_colex = Some(colex);
                 });
                 drop(db);
+                if count_positions {
+                    kmers.sort_unstable();
+                    kmers.dedup();
+                    for x in kmers {
+                        positions[(x & 255) as usize][2] += 1;
+                    }
+                }
 
                 this_color_colex_ranks.sort_unstable();
                 this_color_colex_ranks.dedup();
-                (encode_increasing(&this_color_colex_ranks), unique_lengths)
+                (encode_increasing(&this_color_colex_ranks), unique_lengths, positions)
             })
             .collect();
 
         let mut global_length_counts: Vec<u32> = vec![0; k + 1];
         let mut per_color_lists: Vec<Vec<u8>> = Vec::with_capacity(n_colors);
-        for (list, counts) in per_color_results {
+        let mut position_counts: Vec<[u64; 3]> = vec![[0; 3]; k + 1];
+        for (list, counts, positions) in per_color_results {
             for (len, &count) in counts.iter().enumerate() {
                 global_length_counts[len] += count;
+            }
+            for (len, p) in positions.iter().enumerate() {
+                for j in 0..3 {
+                    position_counts[len][j] += p[j];
+                }
             }
             per_color_lists.push(list);
         }
@@ -550,6 +576,7 @@ pub fn identify_finimizers<P: AsRef<Path> + Send + Sync>(
             finimizer_lengths,
             BitVec::<u64, Lsb0>::from_vec(finimizer_matrix),
             global_length_counts,
+            position_counts,
         )
     });
 
@@ -564,7 +591,7 @@ pub fn identify_finimizers<P: AsRef<Path> + Send + Sync>(
         vec.into_iter().map(|(len, _)| len).collect()
     };
 
-    (finimizer_lengths, finimizer_matrix, lengths_by_freq)
+    (finimizer_lengths, finimizer_matrix, lengths_by_freq, position_counts)
 }
 
 pub fn verify_finimizer_shortest_uniqueness(
@@ -1104,6 +1131,27 @@ impl SeqStream for InputStream {
     }
 }
 
+// Writes, for each finimizer length: the number of distinct finimizers; the number of k-mer
+// positions of the input genomes whose finimizer has that length, on the forward and on the
+// reverse complement strand (so k-mers count as often as they occur, repeats included); and
+// the number of (genome, distinct k-mer) pairs, both strands (each distinct k-mer counted once
+// per genome that has it, so repeats within a genome count once)
+fn write_length_histogram(path: &Path, k: usize, finimizer_lengths: &[u8], position_counts: &[[u64; 3]]) {
+    let mut distinct = vec![0_u64; k + 1];
+    for &len in finimizer_lengths {
+        if len > 0 {
+            distinct[len as usize] += 1;
+        }
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    writeln!(out, "length\tdistinct_finimizers\tforward_positions\treverse_positions\tgenome_kmers").unwrap();
+    for len in 1..=k {
+        let p = position_counts[len];
+        writeln!(out, "{}\t{}\t{}\t{}\t{}", len, distinct[len], p[0], p[1], p[2]).unwrap();
+    }
+    log::info!("Wrote the finimizer length histogram to {}", path.display());
+}
+
 fn mark_bits(bv: &mut BitVec, color: usize, num_colors: usize, to_mark: Vec<usize>) {
     for i in to_mark {
         bv.set(i * num_colors + color, true);
@@ -1159,7 +1207,11 @@ impl ColoredFinimizers {
         temp_dir: &Path,
         reverse: bool,
         sparse: bool,
+        length_histogram: Option<&Path>,
     ) -> Self {
+        if sparse && length_histogram.is_some() {
+            panic!("--length-histogram is not supported with --sparse");
+        }
         log::info!("Building for {} sequence files (colors)", filenames.len());
         let input_stream = InputStream::new(filenames, reverse, n_threads);
         let num_colors = filenames.len();
@@ -1193,8 +1245,11 @@ impl ColoredFinimizers {
                 lengths_by_freq: sorted_lengths,
             }
         } else {
-            let (finimizer_lengths, interleaved_bitmap, sorted_lengths) =
-                identify_finimizers(&sbwt, &lcs, filenames, k, n_threads, reverse);
+            let (finimizer_lengths, interleaved_bitmap, sorted_lengths, position_counts) =
+                identify_finimizers(&sbwt, &lcs, filenames, k, n_threads, reverse, length_histogram.is_some());
+            if let Some(path) = length_histogram {
+                write_length_histogram(path, k, &finimizer_lengths, &position_counts);
+            }
             let concat = get_finimizer_strings(&mut sbwt, &finimizer_lengths, n_threads);
             let nonzero_lengths: Vec<u8> =
                 finimizer_lengths.into_iter().filter(|x| *x > 0).collect();
