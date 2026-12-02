@@ -17,6 +17,10 @@
 #include <unordered_set>
 #include <vector>
 
+#include <stdexcept>
+
+#include "mapped_array.hh"
+
 using namespace std;
 using namespace std::chrono;
 
@@ -33,7 +37,7 @@ class Pred8v2 {
 
        _X.resize(_nblocks+1); //+1 for a useful dummy at the end
        for(uint64_t i=0;i<_nblocks;i++) _X[i] = 0;
-       std::vector<uint8_t> _C(_nblocks, 0);
+       std::vector<uint8_t> _C(_nblocks+1, 0); //+1: the bucket of _u can be number _nblocks (see find_last_bucket)
 
        //NB: TODO currently assumes the 0th bucket is non-empty
 
@@ -100,6 +104,35 @@ class Pred8v2 {
        }
        _X[_nblocks] = (((_X[_nblocks-1] >> 2) + _C[_nblocks-1])<<2);
        cerr << "_X[_nblocks]: " << _X[_nblocks] << '\n';
+       find_last_bucket();
+    }
+
+    // When _u % 256 is 0 or 1, _nblocks is one less than the number of buckets, so the bucket
+    // of the largest elements (number _nblocks) has no entry in _X: its slot holds the dummy.
+    // Its elements are still the last ones of _Y. Here we find where they start, so that
+    // getPredPrefix can search that bucket. The stored index is left as it is.
+    void find_last_bucket(){
+       _last_bucket_outside = (_n > 0) && ((_u >> 8) >= _nblocks);
+       if(!_last_bucket_outside) return;
+       _last_bucket_start = 0;
+       const Array<uint32_t> &_X = this->_X; //read-only: the arrays may lie in a mapped file
+       const Array<uint8_t> &_Y = this->_Y;
+       if(_nblocks > 0){
+          uint32_t x = _X[_nblocks-1];
+          uint64_t last_before; //index of the last element before the bucket
+          if((x & 1) == 0 && (x & 2)){
+             //bucket _nblocks-1 is empty and stores the number of the last non-empty bucket;
+             //the empty bucket right after that one points to its last element
+             last_before = _X[(x >> 2) + 1] >> 2;
+          }else{
+             //the dummy points to the last element of bucket _nblocks-1 or of the one before
+             last_before = _X[_nblocks] >> 2;
+          }
+          _last_bucket_start = last_before + 1;
+       }
+       if(_last_bucket_start >= _n || _Y[_n-1] != (_u & 255)){
+          throw std::runtime_error("The index is inconsistent (last bucket of the predecessor structure)");
+       }
     }
 
     //  FIXME: as of 3 March 2026 this needs to be updated to not use _min, etc.
@@ -142,7 +175,6 @@ class Pred8v2 {
     //  first is the index of the predecessor in the set
     //  second is the length of the prefix (in bits) that key has with its predecessor
     pair<uint64_t, uint64_t> inline getPredPrefix(int64_t key) const{
-        _n_searches++;
         //cerr << "key: " << key << '\n';
         if(key < _min) {
             //cerr << "returning from 1\n";
@@ -153,13 +185,29 @@ class Pred8v2 {
            uint64_t lux = countl_zero(~((_u) ^ (~key))); 
            return {_n-1,lux};
         }
+        if(_last_bucket_outside && (uint64_t)(key>>8) >= _nblocks){
+           //the bucket of the largest elements: see find_last_bucket
+           uint64_t k = key & 255;
+           for(uint64_t j=_last_bucket_start; j < _n; j++){
+              if(_Y[j] >= k){
+                 if(j > _last_bucket_start || _Y[j] == k){
+                    uint64_t idx = j-(1-(_Y[j] == k));
+                    uint64_t pred = _Y[idx];
+                    uint64_t lcp = countl_zero(~((pred) ^ (~k))); //lcp in bits, 64-bit oriented
+                    return {idx,lcp};
+                 }
+                 //the key is smaller than everything in its bucket, so no element is a prefix of it
+                 return {-1, 0};
+              }
+           }
+           return {-1, 0}; //not reached: key <= _u, and _u is the last element of this bucket
+        }
         //cerr << "key: " << key << '\n';
         uint32_t x = _X[key>>8];
         //cerr << "x>>2: " << (x>>2) << '\n';
         //cerr << "key>>8: " << (key>>8) << "_nblocks: " << _nblocks << '\n';
         if(x&1){
            //non-empty bucket
-           _n_hard_searches++;
            uint64_t y = x >> 2; //this is where, in _Y, the bucket elements are located
            //cerr << "Next bucket is empty? " << (1 - (_X[1+(key>>8)]&1)) << '\n';
            uint64_t bcount = ((_X[1+(key>>8)]>>2) + (1 - (_X[1+(key>>8)]&1))) - y;//_C[key>>8] + 1;
@@ -202,7 +250,6 @@ class Pred8v2 {
            return {y+bcount-1,lcp};
         }
         //the bucket that key belongs to is empty
-        _n_easy_searches++;
         uint64_t bk = key>>8;
         uint64_t bp = bk-1; //assume this is an empty bucket preceded by a non-empty bucket
         if(_X[bk] & 2){ //is that really the case?
@@ -245,14 +292,13 @@ class Pred8v2 {
        is.read((char *)&_min, sizeof(uint64_t));
        is.read((char *)&_nblocks, sizeof(uint64_t));
        cerr << "_u _n _min _nblocks _nActiveBuckets: "<<_u<<' '<<_n<<' '<<_min<<' '<<_nblocks<<' '<<_nActiveBuckets<<'\n';
-       _X.resize(_nblocks+1);
-       is.read((char *)_X.data(), sizeof(uint32_t)*(_nblocks+1));
+       _X.load(is, _nblocks+1);
        //_C = new uint8_t[_nblocks];
        //is.read((char *)_C, sizeof(uint8_t)*_nblocks);
        is.read((char *)&_nActiveBuckets, sizeof(uint64_t));
-       _Y.resize(_n);
-       is.read((char *)_Y.data(), sizeof(uint8_t)*_n);
+       _Y.load(is, _n);
        //_X[_nblocks] = (((_X[_nblocks-1] >> 1) + _C[_nblocks-1])<<1);
+       find_last_bucket();
     }
     
    //  Pred8v2(Pred8v2 &other){
@@ -267,9 +313,6 @@ class Pred8v2 {
    //  }
 
     //stats
-    mutable uint64_t _n_searches = 0;  
-    mutable uint64_t _n_easy_searches = 0;  
-    mutable uint64_t _n_hard_searches = 0;  
 
    private:
 
@@ -278,8 +321,10 @@ class Pred8v2 {
     uint64_t _min = 0;  // value of the smallest element
     uint64_t _nblocks = 0;
     uint64_t _nActiveBuckets = 0;
-    std::vector<uint32_t> _X;
-    std::vector<uint8_t> _Y;
+    bool _last_bucket_outside = false; // The bucket of _u has no entry in _X (not stored; see find_last_bucket)
+    uint64_t _last_bucket_start = 0;   // Index in _Y of the first element of that bucket
+    Array<uint32_t> _X;
+    Array<uint8_t> _Y;
 };
 
 #endif

@@ -8,6 +8,8 @@
 #include <sdsl/enc_vector.hpp>
 
 #include "deltaset.hpp"
+#include "mapped_array.hh"
+#include "packed_ints.hh"
 
 using namespace std;
 
@@ -20,10 +22,26 @@ private:
     DeltaSet EF;
     sdsl::bit_vector BV;
 
+    // After load() the bitmaps and the lists are read from here, and BV and L stay empty
+    bool loaded = false;
+    Array<uint64_t> loaded_BV;
+    PackedInts loaded_L;
+
 public:
-    const std::vector<uint16_t> &getL() const { return L; }
     const DeltaSet &getEF() const { return EF; }
-    const sdsl::bit_vector &getBV() const { return BV; }
+    // The words of the concatenated bitmaps, and the concatenated lists of colors.
+    // The pointers may be unaligned: read through their element type.
+    const Array<uint64_t>::element *bitmap_words() const
+    {
+        return loaded ? loaded_BV.data() : reinterpret_cast<const Array<uint64_t>::element *>(BV.data());
+    }
+    // Only in a loaded index
+    const PackedInts &list_colors() const
+    {
+        if (!loaded)
+            throw std::logic_error("The color lists are read only from a loaded index");
+        return loaded_L;
+    }
     uint64_t sparse_count = 0;
     uint64_t dense_count = 0;
 
@@ -65,6 +83,7 @@ public:
         const size_t sparse_thr = n_colors / 16;
         const size_t dense_thr = (n_colors * 15) / 16;
 
+        const size_t n_words = (n_colors + 63) / 64;
         for (auto &[bv, old_offsets] : deduplicated_cs)
         {
             const uint64_t start = old_offsets[0];
@@ -77,11 +96,11 @@ public:
             {
                 // store 1s explicitly
                 // TODO more efficient ?
-                for (size_t c = 0; c < n_colors; c++)
+                for (size_t w = 0; w < n_words; w++)
                 {
-                    if (bv[c])
+                    for (uint64_t word = bv.data()[w]; word != 0; word &= word - 1)
                     {
-                        L.push_back(static_cast<uint16_t>(c));
+                        L.push_back(static_cast<uint16_t>(w * 64 + __builtin_ctzll(word)));
                     }
                 }
                 // color set ids = rank in L
@@ -99,9 +118,10 @@ public:
                 const uint64_t old_offset = old_offsets[0] * n_colors;
                 // BV.resize(BV.size()+n_colors); // Resize BV every time.. not very efficient
                 BV_size++; // augment every time a new color set is added
-                for (size_t j = 0; j < n_colors; ++j)
+                for (size_t j = 0; j < n_colors; j += 64)
                 {
-                    temp_BV[new_offset + j] = bv[j];
+                    const uint8_t len = std::min<size_t>(64, n_colors - j);
+                    temp_BV.set_int(new_offset + j, bv.get_int(j, len), len);
                 }
 
                 // mark BV color set ids
@@ -116,11 +136,15 @@ public:
             else
             {
                 // very dense
-                for (size_t c = 0; c < n_colors; c++)
+                for (size_t w = 0; w < n_words; w++)
                 {
-                    if (!bv[c])
+                    const uint8_t len = std::min<size_t>(64, n_colors - w * 64);
+                    // The colors of this word that are absent from the set
+                    uint64_t word = ~bv.data()[w];
+                    if (len < 64) word &= (1ULL << len) - 1;
+                    for (; word != 0; word &= word - 1)
                     {
-                        temp_cL.push_back(static_cast<uint16_t>(c));
+                        temp_cL.push_back(static_cast<uint16_t>(w * 64 + __builtin_ctzll(word)));
                     }
                 }
                 // color set ids = rank in temp_cL
@@ -359,7 +383,7 @@ public:
         if (dense_count - (sparse_count) > 0) cerr << "very dense sizes max = " << max_dense << endl;
     }
 
-    void serialize(std::ostream &out) const
+    void serialize(std::ostream &out, const uint64_t format) const
     {
 
         // counts
@@ -370,26 +394,49 @@ public:
         // EF
         EF.serialize(out);
         // L
-        size_t L_size = L.size();
-        out.write(reinterpret_cast<const char *>(&L_size), sizeof(L_size));
-        out.write(reinterpret_cast<const char *>(L.data()), L_size * sizeof(uint16_t));
+        if (format >= 3)
+        {
+            uint64_t max_color = 0;
+            for (uint16_t c : L)
+                max_color = std::max<uint64_t>(max_color, c);
+            PackedInts packed;
+            packed.build(L.data(), L.size(), PackedInts::bits_for(max_color));
+            packed.serialize(out);
+        }
+        else
+        {
+            size_t L_size = L.size();
+            out.write(reinterpret_cast<const char *>(&L_size), sizeof(L_size));
+            out.write(reinterpret_cast<const char *>(L.data()), L_size * sizeof(uint16_t));
+        }
     }
 
-    void load(std::istream &in)
+    void load(std::istream &in, const uint64_t format)
     {
 
         // counts
         in.read(reinterpret_cast<char *>(&sparse_count), sizeof(sparse_count));
         in.read(reinterpret_cast<char *>(&dense_count), sizeof(dense_count));
-        // BV
-        sdsl::load(BV, in);
+        // BV, as sdsl writes a bit vector: its length in bits, then its 64-bit words
+        uint64_t BV_bits = 0;
+        in.read(reinterpret_cast<char *>(&BV_bits), sizeof(BV_bits));
+        if (BV_bits > UINT64_MAX - 63)
+            throw std::length_error("bit vector length");
+        loaded_BV.load(in, (BV_bits + 63) / 64);
         // EF
         EF.load(in);
         // L
-        size_t L_size = 0;
-        in.read(reinterpret_cast<char *>(&L_size), sizeof(L_size));
-        L.resize(L_size);
-        in.read(reinterpret_cast<char *>(L.data()), L_size * sizeof(uint16_t));
+        if (format >= 3)
+        {
+            loaded_L.load(in);
+        }
+        else
+        {
+            size_t L_size = 0;
+            in.read(reinterpret_cast<char *>(&L_size), sizeof(L_size));
+            loaded_L.load_plain(in, L_size, sizeof(uint16_t));
+        }
+        loaded = true;
     }
 
 };

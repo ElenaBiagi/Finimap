@@ -2,7 +2,10 @@
 #define _PREF_TAB_H_
 
 #include <algorithm>
+#include "mapped_array.hh"
+#include "packed_ints.hh"
 #include <bit>
+#include <cstring>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -149,16 +152,15 @@ class PrefTab {
         //cerr << "v: " << v << '\n';
         uint32_t i = v;
         for(;i<v+blen;i++){
-           //cerr << "key: " << key << " curr: " << ((_F[i]>>preflenbits)<<preflenbits) <<'\n';
-           if(((_F[i]>>preflenbits)<<preflenbits)>=key){
+           //cerr << "key: " << key << " curr: " << A(i) <<'\n';
+           if(A(i)>=key){
               break;
            }
         }
-        return {i-(((_F[i]>>preflenbits)<<preflenbits)==key), (((_F[i]>>preflenbits)<<preflenbits)==key)};
+        return {i-(A(i)==key), (A(i)==key)};
     }
 
     pair<int64_t, uint64_t> finiLookup(uint64_t key, uint64_t keylen) const{
-       _n_searches++;
        uint64_t preflenbits = _preflen<<1;
        //cerr << "preflenbits: " << preflenbits << '\n';
        uint64_t shift = 64-preflenbits;
@@ -169,16 +171,13 @@ class PrefTab {
        if(v&1){
           //cerr << "Empty bucket\n";
           //empty bucket
-          _n_easy_searches++;
-          _n_failed_searches++;
           return {-1,0};
        }
        //non-empty bucket
        //cerr << "Non-empty bucket\n";
-       _n_hard_searches++;
        v = v >> 1;
        //check if we are smaller than everything in our bucket
-       if(((_F[v]>>preflenbits)<<preflenbits)>key){
+       if(A(v)>key){
           //cerr << "No predecessor in bucket\n";
           return {-1,0};
        }
@@ -191,14 +190,14 @@ class PrefTab {
        if(blen < BIN_SEARCH_THRESHOLD){
           //cerr << "Scanning search: " << blen << " items \n";
           for(;i<v+blen;i++){
-             //cerr << "Item: " << (i-v) << ", key: " << key << " curr: " << ((_F[i]>>preflenbits)<<preflenbits) <<'\n';
-             if(((_F[i]>>preflenbits)<<preflenbits)>=key){
+             //cerr << "Item: " << (i-v) << ", key: " << key << " curr: " << A(i) <<'\n';
+             if(A(i)>=key){
                 //cerr << "breaking\n";
                 break;
              }
           }
           //cerr << "Normal i: "<<i<<'\n';
-          //cerr << "Equal to key? " << (((_F[i]>>preflenbits)<<preflenbits)==key)<<'\n';
+          //cerr << "Equal to key? " << (A(i)==key)<<'\n';
        }
        else{
           //cerr << "Binary search...\n";
@@ -206,7 +205,7 @@ class PrefTab {
           uint32_t high = v+blen-1;
           while(low <= high){
              uint32_t mid = (low + high) >> 1;
-             uint64_t midVal = ((_F[mid]>>preflenbits)<<preflenbits);
+             uint64_t midVal = A(mid);
              if (midVal < key){
                 low = mid + 1;
                 i = low; //key not found, low is the index of the first element greater than key
@@ -223,93 +222,137 @@ class PrefTab {
        if(i == (v + blen)){
           i--; //i now points to the predecessor
        }else{
-          i -= (1 - (((_F[i]>>preflenbits)<<preflenbits)==key)); //i now points to the predecessor
+          i -= (1 - (A(i)==key)); //i now points to the predecessor
        }
        //cerr << "Adjust i: " << i << '\n';
        //compute the LCP between the query and the predecessor
-       uint64_t el = (_F[i] & (((uint64_t)1)<<preflenbits)-((uint64_t)1)); //the length of the finimizer
-       uint64_t pred = ((_F[i]>>preflenbits)<<preflenbits);
-       //uint64_t lcp = (__builtin_clzll((_F[i]>>preflenbits) ^ (~(key >> preflenbits))) - preflenbits)/2;
+       uint64_t el = len(i); //the length of the finimizer
+       uint64_t pred = A(i);
+       //uint64_t lcp = (__builtin_clzll((F(i)>>preflenbits) ^ (~(key >> preflenbits))) - preflenbits)/2;
        uint64_t lcp = countl_zero(~((pred) ^ (~key)));
        lcp = _preflen + (lcp >> 1); //convert from bit matches to symbol matches
        //cerr << "pred el lcp: " << i << ' ' << el << ' ' << lcp << ' ' << ((lcp >= el) ? '*' : ' ') << '\n';
        if(lcp >= el && el <= keylen){
           return {i,el};
        }
-       _n_failed_searches++;
        return {-1,0};
-       //{i-(((_F[i]>>preflenbits)<<preflenbits)==key), (((_F[i]>>preflenbits)<<preflenbits)==key)};
+       //{i-(A(i)==key), (A(i)==key)};
+    }
+
+    // Finimizer i: its characters after the prefix, from the top bit, and its length in the
+    // lowest bits. In index format 4 these are stored packed: the characters after the prefix
+    // (62 - 2 * preflen bits, as the last two bits are always zero) and the length (5 bits).
+    uint64_t F(uint64_t i) const
+    {
+       if(!_packed) return _F[i];
+       const uint64_t v = packed_value(i);
+       return ((v >> 5) << _fshift) | (v & 31);
+    }
+
+    // The characters of finimizer i after the prefix, from the top bit (F(i) without its length)
+    uint64_t A(uint64_t i) const
+    {
+       if(!_packed){
+          const uint64_t pl = _preflen << 1;
+          return (_F[i] >> pl) << pl;
+       }
+       return (packed_value(i) >> 5) << _fshift;
+    }
+
+    // The length of finimizer i
+    uint64_t len(uint64_t i) const
+    {
+       return _packed ? (packed_value(i) & 31) : (_F[i] & ((((uint64_t)1) << (_preflen << 1)) - 1));
+    }
+
+    // The packed values take a whole number of bytes, so that each is one unaligned load
+    static uint64_t packed_width(uint64_t preflen) { return (67 - 2*preflen + 7) / 8 * 8; }
+    // Whether index format 4 stores the finimizers packed with this prefix length
+    static bool packs(uint64_t preflen) { return preflen >= 6 && preflen <= 30; }
+
+    uint64_t packed_value(uint64_t i) const
+    {
+       uint64_t v;
+       std::memcpy(&v, _fbytes + i * _fstride, 8);
+       return v & _fmask;
     }
 
     uint64_t sizeInBytes() const{
        uint64_t sz = 0;
        sz += 3*sizeof(uint64_t);
        sz += _nprefs*sizeof(uint32_t);
-       sz += _nfins*sizeof(uint64_t);
+       sz += _packed ? _Fp.size_in_bytes() : _nfins*sizeof(uint64_t);
        return sz;
     }
 
-    int64_t serialize(std::ostream& os) const{
+    int64_t serialize(std::ostream& os, const uint64_t format) const{
        cerr << "PrefTab.serialize()...";
        int64_t written = 0;
        os.write((char *)&_preflen, sizeof(uint64_t));
        os.write((char *)&_nprefs, sizeof(uint64_t));
        os.write((char *)&_nfins, sizeof(uint64_t));
        os.write((char *)_X.data(), (_nprefs+1)*sizeof(uint32_t));
-       os.write((char *)_F.data(), _nfins*sizeof(uint64_t));
        written += 3*sizeof(uint64_t);
        written += _nprefs*sizeof(uint32_t);
-       written += _nfins*sizeof(uint64_t);
-       for(int i=0;i<10;i++){
-          cerr << _X[i] << ' ';
-       }
-       cerr << '\n';
-       for(int i=0;i<10;i++){
-          cerr << _F[i] << ' ';
+       if(format >= 4 && packs(_preflen)){
+          const uint64_t shift = 2*_preflen + 2;
+          vector<uint64_t> packed(_nfins);
+          for(uint64_t i=0;i<_nfins;i++){
+             const uint64_t f = F(i);
+             if((f & 31) != (f & ((((uint64_t)1)<<(2*_preflen))-1)) || ((f >> 5) << 5 & ((((uint64_t)1)<<shift)-1)) != 0)
+                throw std::logic_error("PrefTab: a finimizer does not have the expected layout");
+             packed[i] = ((f >> shift) << 5) | (f & 31);
+          }
+          PackedInts p;
+          p.build(packed.data(), packed.size(), packed_width(_preflen));
+          p.serialize(os);
+          written += p.size_in_bytes() + 24;
+       }else{
+          os.write((char *)_F.data(), _nfins*sizeof(uint64_t));
+          written += _nfins*sizeof(uint64_t);
        }
        cerr << '\n';
        return written;
     }
 
-    void load(std::istream& is){
+    void load(std::istream& is, const uint64_t format){
        cerr << "PrefTab.load()...";
        is.read((char *)&_preflen, sizeof(uint64_t));
        is.read((char *)&_nprefs, sizeof(uint64_t));
        is.read((char *)&_nfins, sizeof(uint64_t));
        cerr << "preflen nprefs nfins: "<<_preflen<<' '<<_nprefs<<' '<<_nfins<<'\n';
-       _X.resize(_nprefs+1);
-       is.read((char *)_X.data(), (_nprefs+1)*sizeof(uint32_t));
-       uint64_t nempties = 0;
-       for(int i=0;i<_nprefs;i++){
-          nempties += (_X[i] & 1);
+       if(_preflen < 1 || _preflen > 31 || _nprefs != (((uint64_t)1) << (2*_preflen)))
+          throw std::runtime_error("The index is inconsistent (long finimizers)");
+       _X.load(is, _nprefs+1);
+       _packed = format >= 4 && packs(_preflen);
+       _fshift = 2*_preflen + 2;
+       if(_packed){
+          _Fp.load(is);
+          if(is && (_Fp.size() != _nfins || _Fp.bits() != packed_width(_preflen)))
+             throw std::runtime_error("The index is inconsistent (long finimizers)");
+          _fbytes = reinterpret_cast<const uint8_t *>(_Fp.address(0));
+          _fstride = _Fp.bits() / 8;
+          _fmask = _Fp.bits() >= 64 ? ~(uint64_t)0 : (((uint64_t)1) << _Fp.bits()) - 1;
+       }else{
+          _F.load(is, _nfins);
        }
-       cerr << "# empty buckets: "<<nempties<<'\n';
-       _F.resize(_nfins);
-       is.read((char *)_F.data(), _nfins*sizeof(uint64_t));
-       for(int i=0;i<10;i++){
-          cerr << _X[i] << ' ';
-       }
-       cerr << '\n';
-       for(int i=0;i<10;i++){
-          cerr << _F[i] << ' ';
-       }
-       cerr << '\n';
     }
    
 
    
     //instrumenting statistics
-    mutable uint64_t _n_searches = 0;
-    mutable uint64_t _n_easy_searches = 0;
-    mutable uint64_t _n_hard_searches = 0;
-    mutable uint64_t _n_failed_searches = 0;
  
    private:
     uint64_t _preflen; //prefix length used for lookup table
     uint64_t _nprefs; //the number of prefixes == 1<<(_preflen<<1);
     uint64_t _nfins; //the number of finimizers == |_F|
-    std::vector<uint32_t> _X; //the lookup table _X[0.._nprefs-1]
-    std::vector<uint64_t> _F; //the finimizers, minus their prefixes, bit-packed and tagged with their lengths
+    Array<uint32_t> _X;
+    Array<uint64_t> _F;   // index formats 1 to 3, and while building
+    PackedInts _Fp;       // index format 4
+    bool _packed = false;
+    uint64_t _fshift = 0;
+    const uint8_t *_fbytes = nullptr; // format 4: the packed values, _fstride bytes each
+    uint64_t _fstride = 8, _fmask = ~(uint64_t)0;
 };
 
 #endif
